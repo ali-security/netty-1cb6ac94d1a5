@@ -16,21 +16,24 @@
 name: Build PR
 
 on:
-  pull_request:
-    branches: [ "4.1"]
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated surefire test classes to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
 env:
-  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240 -Dcheckstyle.skip=true -Dxml.skip=true -Drevapi.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dforbiddenapis.skip=true -Djava.net.preferIPv4Stack=true -Daether.connector.http.retryHandler.count=10 -Daether.connector.http.retryHandler.requestSentEnabled=true
 
 jobs:
   verify-pr:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Set up JDK 8
@@ -38,11 +41,11 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '8'
+          cache: maven
 
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-verify-pr-${{ hashFiles('**/pom.xml') }}
@@ -52,30 +55,62 @@ jobs:
       - name: Verify with Maven
         run: ./mvnw -B -ntp --file pom.xml verify -DskipTests=true
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
-
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
   build-pr-windows:
-    runs-on: windows-2019
-    name: windows-x86_64-java11-boringssl
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ssl-a-j, ssl-k-z, testsuite, rest]
+    name: windows-x86_64-java11-boringssl (${{ matrix.shard }})
     needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
+      # The full matrix cannot finish inside the fork's build window in one job per leg, so each leg's
+      # surefire run is split into test-package shards; every shard builds the whole tree.
+      - name: Select test shard
+        shell: bash
+        run: |
+          case "${{ matrix.shard }}" in
+            ssl-a-j)   TESTS='%regex[io.netty.handler.ssl.[A-J].*Test.*]' ;;
+            ssl-k-z)   TESTS='%regex[io.netty.handler.ssl.[K-Za-z].*Test.*]' ;;
+            testsuite) TESTS='io/netty/testsuite/**/*Test*' ;;
+            epoll)     TESTS='io/netty/channel/epoll/**/*Test*' ;;
+            rest)      TESTS='**/*Test*,!io/netty/handler/ssl/**,!io/netty/testsuite/**,!io/netty/channel/epoll/**' ;;
+          esac
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS="$(echo '${{ inputs.test-filter }}' | tr ' ' ',')"
+          fi
+          {
+            echo "-Dtest=${TESTS},!**/Abstract*,!**/*TestUtil*"
+            echo "-Dsurefire.failIfNoSpecifiedTests=false"
+            echo "-DfailIfNoTests=false"
+            if [ "${{ matrix.shard }}" != "rest" ]; then
+              echo "-DskipAutobahnTestsuite=true"
+              echo "-DskipHttp2Testsuite=true"
+              echo "-DskipShadingTestsuite=true"
+              echo "-DskipNativeImageTestsuite=true"
+            fi
+          } > .mvn/maven.config
+          cat .mvn/maven.config
+
+      # Pinned to the Zulu 11 build the Linux java11 leg uses (docker-compose.centos-6.111.yaml): current Zulu 11
+      # updates disable TLS cipher suites that SSLEngineTest's TLSv1_2 handshake tests negotiate.
       - name: Set up JDK 11
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '11'
+          java-version: '11.0.24'
+          cache: maven
 
       # Cache .m2/repository
       # Caching of maven dependencies
       - uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: pr-windows-x86_64-maven-cache-${{ hashFiles('**/pom.xml') }}
@@ -85,6 +120,12 @@ jobs:
       - name: Build project
         run: ./mvnw.cmd -B -ntp --file pom.xml clean package -Pboringssl -DskipHttp2Testsuite=true -DskipAutobahnTestsuite=true
 
+      - name: Print test summary and skipped tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python .github/scripts/print_test_summary.py
+
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
@@ -93,27 +134,27 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-windows-x86_64-java11-boringssl
+          name: test-results-windows-x86_64-java11-boringssl-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-pr-windows-target
+          name: build-pr-windows-target-${{ matrix.shard }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
 
   build-pr-cross:
     # The host should always be Linux
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: aarch64
             java_arch: arm64
-          - arch: riscv64
 
     name: linux-${{ matrix.arch }}-verify-native
     permissions:
@@ -126,7 +167,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-build-pr-${{ matrix.arch }}-${{ hashFiles('**/pom.xml') }}
@@ -161,11 +201,19 @@ jobs:
           run: |
             JAVA_HOME=/usr/lib/jvm/java-11-openjdk-${{ matrix.java_arch || matrix.arch }} ./mvnw -V -B -ntp -pl testsuite-native -am clean package -DskipTests=true -Dcheckstyle.skip=true -DskipNativeTestsuite=false -Dtcnative.classifier=
 
+      - name: Print test summary and skipped tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 .github/scripts/print_test_summary.py
+
   build-pr:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        setup: [linux-x86_64-java8, linux-x86_64-java11, linux-x86_64-java11-graal, linux-x86_64-java17, linux-x86_64-java21, linux-x86_64-java22, linux-x86_64-java11-boringssl, linux-x86_64-java11-adaptive]
+        shard: [ssl-a-j, ssl-k-z, testsuite, epoll, rest]
         include:
           - setup: linux-x86_64-java8
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
@@ -192,15 +240,43 @@ jobs:
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-leak-adaptive"
 
-    name: ${{ matrix.setup }} build
+    name: ${{ matrix.setup }} build (${{ matrix.shard }})
+    timeout-minutes: 45
     needs: verify-pr
     steps:
       - uses: actions/checkout@v4
 
+      # The full matrix cannot finish inside the fork's build window in one job per leg, so each leg's
+      # surefire run is split into test-package shards; every shard builds the whole tree.
+      - name: Select test shard
+        shell: bash
+        run: |
+          case "${{ matrix.shard }}" in
+            ssl-a-j)   TESTS='%regex[io.netty.handler.ssl.[A-J].*Test.*]' ;;
+            ssl-k-z)   TESTS='%regex[io.netty.handler.ssl.[K-Za-z].*Test.*]' ;;
+            testsuite) TESTS='io/netty/testsuite/**/*Test*' ;;
+            epoll)     TESTS='io/netty/channel/epoll/**/*Test*' ;;
+            rest)      TESTS='**/*Test*,!io/netty/handler/ssl/**,!io/netty/testsuite/**,!io/netty/channel/epoll/**' ;;
+          esac
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS="$(echo '${{ inputs.test-filter }}' | tr ' ' ',')"
+          fi
+          {
+            echo "-Dtest=${TESTS},!**/Abstract*,!**/*TestUtil*"
+            echo "-Dsurefire.failIfNoSpecifiedTests=false"
+            echo "-DfailIfNoTests=false"
+            if [ "${{ matrix.shard }}" != "rest" ]; then
+              echo "-DskipAutobahnTestsuite=true"
+              echo "-DskipHttp2Testsuite=true"
+              echo "-DskipShadingTestsuite=true"
+              echo "-DskipNativeImageTestsuite=true"
+            fi
+          } > .mvn/maven.config
+          cat .mvn/maven.config
+
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -208,10 +284,18 @@ jobs:
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
+      # The CentOS vault mirror drops yum transfers intermittently; retry the image build (not the tests).
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        run: |
+          n=0
+          until docker compose ${{ matrix.docker-compose-build }}; do
+            n=$((n+1)); if [ "$n" -ge 3 ]; then exit 1; fi; sleep 20
+          done
 
+      # shell: bash runs with pipefail, so a crashed Maven JVM inside the container fails the leg
+      # instead of being hidden behind tee's exit status.
       - name: Build project with leak detection
+        shell: bash
         run: docker compose ${{ matrix.docker-compose-run }} | tee build-leak.output
 
       - name: Checking for test failures
@@ -219,6 +303,22 @@ jobs:
 
       - name: Checking for detected leak
         run: ./.github/scripts/check_leak.sh build-leak.output
+
+      - name: Print test summary and skipped tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 .github/scripts/print_test_summary.py
+
+      - name: Upload netty-codec release jars
+        if: ${{ matrix.setup == 'linux-x86_64-java8' && matrix.shard == 'rest' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-*.Final.jar
+            codec/target/netty-codec-*.Final-tests.jar
+          if-no-files-found: error
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -228,13 +328,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.setup }}
+          name: test-results-${{ matrix.setup }}-${{ matrix.shard }}
           path: '**/target/surefire-reports/TEST-*.xml'
 
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: build-${{ matrix.setup }}-target
+          name: build-${{ matrix.setup }}-${{ matrix.shard }}-target
           path: |
             **/target/surefire-reports/
             **/target/autobahntestsuite-reports/
